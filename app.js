@@ -546,7 +546,7 @@ function setupGuestConnection(connection) {
   });
   connection.on("close", () => {
     const id = connection._sessionId;
-    if (id) {
+    if (id && guestConnections.get(id) === connection) {
       guestConnections.delete(id);
       game.markDisconnected(id);
       emitHostState();
@@ -563,12 +563,12 @@ function startHost(name) {
     attempts += 1;
     const code = makeCode();
     peer = new Peer(code, PEER_OPTIONS);
+    peer.on("connection", setupGuestConnection);
 
     peer.on("open", (id) => {
       hostSessionId = id;
       isHost = true;
       game.createRoom(id, name, id);
-      peer.on("connection", setupGuestConnection);
       emitHostState();
     });
 
@@ -581,40 +581,89 @@ function startHost(name) {
       showToast(error.message || "Could not create the room.");
     });
 
-    peer.on("disconnected", () =>
-      showToast("Peer signaling disconnected. Reconnecting..."),
-    );
+    peer.on("disconnected", () => {
+      showToast("Peer signaling disconnected. Reconnecting...");
+      peer.reconnect();
+    });
   };
 
   createPeer();
 }
 
 function connectToHost(code, name) {
-  peer = new Peer(PEER_OPTIONS);
-  peer.on("open", () => {
-    hostConnection = peer.connect(code, { reliable: true });
-    hostConnection.on("open", () => {
-      command("join-room", [code, name], (result) => {
-        if (!result.ok) {
-          showToast(result.error || "Could not join the room.");
+  let attempt = 0;
+  let connectionTimer;
+  let joining = true;
+
+  const createAttempt = () => {
+    let attemptFailed = false;
+    const guestPeer = new Peer(PEER_OPTIONS);
+    peer = guestPeer;
+    connectionTimer = setTimeout(
+      () => failAttempt("The host did not respond."),
+      8000,
+    );
+
+    const failAttempt = (message) => {
+      clearTimeout(connectionTimer);
+      if (attemptFailed || !joining) return;
+      attemptFailed = true;
+      guestPeer.destroy();
+      peer = null;
+      hostConnection = null;
+      callbacks.clear();
+      attempt += 1;
+      if (attempt < 3) {
+        showToast(`${message} Retrying...`);
+        setTimeout(createAttempt, 500);
+      } else {
+        joining = false;
+        showToast(message || "Could not join the room.");
+        resetConnection();
+      }
+    };
+
+    guestPeer.on("open", () => {
+      hostConnection = guestPeer.connect(code, {
+        reliable: true,
+        serialization: "json",
+      });
+      hostConnection.on("open", () => {
+        clearTimeout(connectionTimer);
+        connectionTimer = setTimeout(
+          () => failAttempt("The host did not respond."),
+          8000,
+        );
+        command("join-room", [code, name], (result) => {
+          clearTimeout(connectionTimer);
+          if (!result.ok) {
+            joining = false;
+            showToast(result.error || "Could not join the room.");
+            resetConnection();
+            return;
+          }
+          joining = false;
+        });
+      });
+      hostConnection.on("data", handlePacket);
+      hostConnection.on("close", () => {
+        if (joining) {
+          failAttempt("The host connection closed.");
+        } else if (room) {
+          showToast("The host has closed the room.");
           resetConnection();
         }
       });
+      hostConnection.on("error", (error) =>
+        failAttempt(error.message || "Connection error."),
+      );
     });
-    hostConnection.on("data", handlePacket);
-    hostConnection.on("close", () => {
-      if (room) {
-        showToast("The host has closed the room.");
-        resetConnection();
-      }
-    });
-    hostConnection.on("error", (error) =>
-      showToast(error.message || "Connection error."),
+    guestPeer.on("error", (error) =>
+      failAttempt(error.message || "Could not join the room."),
     );
-  });
-  peer.on("error", (error) =>
-    showToast(error.message || "Could not join the room."),
-  );
+  };
+
+  createAttempt();
 }
 
 function createRoom() {
