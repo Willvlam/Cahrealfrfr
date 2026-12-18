@@ -60,7 +60,12 @@ function shuffle(items) {
       result[index],
     ];
   }
+
   return result;
+}
+
+function forFirebase(value) {
+  return JSON.parse(JSON.stringify(value));
 }
 
 function makeCode() {
@@ -469,7 +474,7 @@ async function emitHostState() {
       // A player can disappear while the room is being updated.
     }
   }
-  await set(ref(db, `rooms/${roomCode}/states`), states);
+  await set(ref(db, `rooms/${roomCode}/states`), forFirebase(states));
 }
 
 async function runHostCommand(packet) {
