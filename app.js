@@ -23,9 +23,9 @@ let stateKey = "";
 let toastTimer;
 
 const sessionId =
-  localStorage.getItem("cah-session-id") ??
+  sessionStorage.getItem("cah-session-id") ??
   crypto.randomUUID();
-localStorage.setItem("cah-session-id", sessionId);
+sessionStorage.setItem("cah-session-id", sessionId);
 
 const guestConnections = new Map();
 const callbacks = new Map();
