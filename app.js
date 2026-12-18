@@ -1,9 +1,5 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
 import {
-  getAuth,
-  signInAnonymously,
-} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import {
   getDatabase,
   get,
   onChildAdded,
@@ -30,7 +26,6 @@ let hasSubmitted = false;
 let stateKey = "";
 let toastTimer;
 let db;
-let auth;
 let roomCode = null;
 let commandListener;
 let presenceListener;
@@ -587,9 +582,10 @@ async function startHost(name) {
   isHost = true;
   game.createRoom(sessionId, name, code);
   const roomRef = ref(db, `rooms/${code}`);
-  await set(ref(db, `rooms/${code}/hostId`), sessionId);
   roomDisconnect = onDisconnect(roomRef);
   roomDisconnect.remove();
+  await set(ref(db, `rooms/${code}/hostId`), sessionId);
+  await set(ref(db, `rooms/${code}/presence/${sessionId}`), true);
   commandListener = onChildAdded(
     ref(db, `rooms/${code}/commands`),
     async (snapshot) => {
@@ -605,7 +601,7 @@ async function startHost(name) {
       if (!roomData) return;
       let changed = false;
       roomData.players.forEach((player) => {
-        const connected = presence[player.id] !== false;
+        const connected = presence[player.id] === true;
         if (player.connected !== connected) {
           player.connected = connected;
           changed = true;
@@ -992,9 +988,7 @@ app.addEventListener("keydown", (event) => {
 async function init() {
   try {
     const firebaseApp = initializeApp(firebaseConfig);
-    auth = getAuth(firebaseApp);
     db = getDatabase(firebaseApp);
-    await signInAnonymously(auth);
 
     const response = await fetch(new URL("./cards.json", import.meta.url));
     if (!response.ok) throw new Error("Could not load the card deck.");

@@ -1,8 +1,8 @@
 # Cahrealfrfr
 
 A static multiplayer party game built with plain HTML, CSS, and JavaScript.
-Firebase Authentication and Realtime Database keep rooms synchronized while the
-host browser remains the authoritative game-state manager.
+Firebase Realtime Database keeps rooms synchronized while the host browser
+remains the authoritative game-state manager.
 
 ## Play
 
@@ -17,25 +17,29 @@ host browser remains the authoritative game-state manager.
 Closing the host tab ends that room. Players can reconnect to an active room with
 the same browser session if their connection drops.
 
+The host's presence is stored in Realtime Database. When the host disconnects,
+Firebase removes the complete room, including commands, acknowledgements,
+states, and presence data. Guest disconnects only mark their presence false.
+
 ## Firebase setup
 
 1. Create a Firebase project and a web app.
-2. Enable **Authentication → Sign-in method → Anonymous**.
-3. Create a **Realtime Database**.
-4. Copy the web app config into `firebase-config.js`.
-5. Set the Realtime Database rules to allow signed-in users:
+2. Create a **Realtime Database**.
+3. Copy the web app config into `firebase-config.js`.
+4. Set the Realtime Database rules to allow public room access:
 
 ```json
 {
   "rules": {
-    ".read": "auth != null",
-    ".write": "auth != null"
+    ".read": true,
+    ".write": true
   }
 }
 ```
 
-The config values are public Firebase identifiers, not secrets. For a production
-game, replace the broad rules with room-specific validation rules.
+The config values are public Firebase identifiers, not secrets. These broad
+rules are suitable only for a prototype; use room-specific validation rules for
+a production game.
 
 ## Run locally
 
