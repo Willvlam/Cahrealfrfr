@@ -434,7 +434,7 @@ function resetConnection() {
   if (isHost && roomCode) {
     remove(ref(db, `rooms/${roomCode}`));
   } else if (roomCode) {
-    set(ref(db, `rooms/${roomCode}/presence/${sessionId}`), false);
+    remove(ref(db, `rooms/${roomCode}/presence/${sessionId}`));
   }
 
   hostSessionId = null;
@@ -508,8 +508,8 @@ async function runHostCommand(packet) {
         throw new Error("Unknown game command.");
     }
 
-    await reply(requestId, { ok: true });
     await emitHostState();
+    await reply(requestId, { ok: true });
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Something went wrong.";
@@ -628,12 +628,14 @@ async function connectToHost(code, name) {
 
     roomCode = code;
     let joining = true;
+    let hasReceivedState = false;
     stateListener = onValue(
       ref(db, `rooms/${code}/states/${sessionId}`),
       (snapshot) => {
         if (snapshot.exists()) {
+          hasReceivedState = true;
           setRoom(snapshot.val());
-        } else if (!joining) {
+        } else if (!joining && hasReceivedState) {
           showToast("The host has closed the room.");
           resetConnection();
         }
@@ -643,7 +645,7 @@ async function connectToHost(code, name) {
     const presenceRef = ref(db, `rooms/${code}/presence/${sessionId}`);
     await set(presenceRef, true);
     presenceDisconnect = onDisconnect(presenceRef);
-    presenceDisconnect.set(false);
+    presenceDisconnect.remove();
 
     await command("join-room", [code, name], (result) => {
       if (!result.ok) {
