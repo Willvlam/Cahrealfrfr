@@ -1,34 +1,50 @@
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import {
+  getAuth,
+  signInAnonymously,
+} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import {
+  getDatabase,
+  get,
+  onChildAdded,
+  onDisconnect,
+  onValue,
+  ref,
+  remove,
+  set,
+} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
+import { firebaseConfig } from "./firebase-config.js";
+
 const app = document.querySelector("#app");
 const toast = document.querySelector("#toast");
 
-const PEER_OPTIONS = {
-  host: "0.peerjs.com",
-  port: 443,
-  path: "/",
-  secure: true,
-  debug: 0,
-};
 const ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const HAND_SIZE = 10;
 
 let cards;
 let room = null;
-let peer = null;
-let hostConnection = null;
 let hostSessionId = null;
 let isHost = false;
 let selected = [];
 let hasSubmitted = false;
 let stateKey = "";
 let toastTimer;
+let db;
+let auth;
+let roomCode = null;
+let commandListener;
+let presenceListener;
+let stateListener;
+let roomDisconnect;
+let presenceDisconnect;
 
 const sessionId =
   sessionStorage.getItem("cah-session-id") ??
   crypto.randomUUID();
 sessionStorage.setItem("cah-session-id", sessionId);
 
-const guestConnections = new Map();
 const callbacks = new Map();
+const ackListeners = new Map();
 
 function escapeHTML(value) {
   return String(value).replace(/[&<>"']/g, (character) => ({
@@ -404,63 +420,69 @@ function setRoom(state) {
 }
 
 function resetConnection() {
-  if (peer) peer.destroy();
-  peer = null;
-  hostConnection = null;
+  commandListener?.();
+  presenceListener?.();
+  stateListener?.();
+  commandListener = undefined;
+  presenceListener = undefined;
+  stateListener = undefined;
+  roomDisconnect?.cancel();
+  presenceDisconnect?.cancel();
+  roomDisconnect = undefined;
+  presenceDisconnect = undefined;
+
+  if (isHost && roomCode) {
+    remove(ref(db, `rooms/${roomCode}`));
+  } else if (roomCode) {
+    set(ref(db, `rooms/${roomCode}/presence/${sessionId}`), false);
+  }
+
   hostSessionId = null;
   isHost = false;
-  guestConnections.clear();
   callbacks.clear();
+  ackListeners.forEach((unsubscribe) => unsubscribe());
+  ackListeners.clear();
   room = null;
+  roomCode = null;
   selected = [];
   hasSubmitted = false;
   stateKey = "";
   render();
 }
 
-function reply(connection, requestId, result) {
+async function reply(requestId, result) {
   if (!requestId) return;
-  if (connection) {
-    connection.send({ type: "ack", requestId, result });
+  const callback = callbacks.get(requestId);
+  if (callback) {
+    callback(result);
+    callbacks.delete(requestId);
     return;
   }
-  const callback = callbacks.get(requestId);
-  callback?.(result);
-  callbacks.delete(requestId);
+  await set(ref(db, `rooms/${roomCode}/acks/${requestId}`), result);
 }
 
-function emitHostState() {
+async function emitHostState() {
   if (!hostSessionId) return;
   const hostState = game.stateFor(hostSessionId);
   setRoom(hostState);
-  for (const [id, connection] of guestConnections) {
+  const states = { [hostSessionId]: hostState };
+  for (const player of game.roomForSession(hostSessionId).players) {
+    if (player.id === hostSessionId) continue;
     try {
-      const state = game.stateFor(id);
-      connection.send({
-        type: "event",
-        event: "room-state",
-        args: [state],
-      });
+      states[player.id] = game.stateFor(player.id);
     } catch {
-      guestConnections.delete(id);
+      // A player can disappear while the room is being updated.
     }
   }
+  await set(ref(db, `rooms/${roomCode}/states`), states);
 }
 
-function sendGuestEvent(connection, event, ...args) {
-  connection?.send({ type: "event", event, args });
-}
-
-function runHostCommand(connection, packet) {
+async function runHostCommand(packet) {
   const { event, args, requestId, sessionId: id } = packet;
   try {
     switch (event) {
       case "join-room":
         game.joinRoom(args[0], id, args[1]);
-        if (connection) {
-          connection._sessionId = id;
-          guestConnections.set(id, connection);
-        }
         break;
       case "start-game":
         game.startGame(id);
@@ -476,36 +498,26 @@ function runHostCommand(connection, packet) {
         break;
       case "leave-room":
         if (id === hostSessionId) {
-          reply(connection, requestId, { ok: true });
-          for (const guest of guestConnections.values()) {
-            sendGuestEvent(guest, "room-left");
-          }
+          await reply(requestId, { ok: true });
           resetConnection();
           return;
         }
         game.leaveRoom(id);
-        reply(connection, requestId, { ok: true });
-        sendGuestEvent(connection, "room-left");
-        guestConnections.delete(id);
-        connection?.close();
-        break;
-      case "request-state":
         break;
       default:
         throw new Error("Unknown game command.");
     }
 
-    reply(connection, requestId, { ok: true });
-    emitHostState();
+    await reply(requestId, { ok: true });
+    await emitHostState();
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Something went wrong.";
-    reply(connection, requestId, { ok: false, error: message });
-    if (connection) sendGuestEvent(connection, "game-error", message);
+    await reply(requestId, { ok: false, error: message });
   }
 }
 
-function command(event, args = [], callback) {
+async function command(event, args = [], callback) {
   const requestId = callback ? crypto.randomUUID() : undefined;
   if (callback) callbacks.set(requestId, callback);
   const packet = {
@@ -517,153 +529,133 @@ function command(event, args = [], callback) {
   };
 
   if (isHost) {
-    runHostCommand(null, packet);
-  } else if (hostConnection?.open) {
-    hostConnection.send(packet);
-  } else {
-    callbacks.delete(requestId);
-    callback?.({ ok: false, error: "Not connected to the room." });
-  }
-}
-
-function handlePacket(data) {
-  if (data?.type === "ack") {
-    const callback = callbacks.get(data.requestId);
-    callback?.(data.result);
-    callbacks.delete(data.requestId);
+    await runHostCommand(packet);
     return;
   }
-  if (data?.type === "event") {
-    if (data.event === "room-state") setRoom(data.args[0]);
-    if (data.event === "game-error") showToast(data.args[0]);
-    if (data.event === "room-left") resetConnection();
+
+  if (!roomCode) {
+    callbacks.delete(requestId);
+    callback?.({ ok: false, error: "Not connected to the room." });
+    return;
+  }
+
+  if (requestId) {
+    const ackRef = ref(db, `rooms/${roomCode}/acks/${requestId}`);
+    let unsubscribe;
+    unsubscribe = onValue(ackRef, (snapshot) => {
+      if (!snapshot.exists()) return;
+      const result = snapshot.val();
+      callbacks.get(requestId)?.(result);
+      callbacks.delete(requestId);
+      unsubscribe();
+      ackListeners.delete(requestId);
+      remove(ackRef);
+    });
+    ackListeners.set(requestId, unsubscribe);
+  }
+
+  try {
+    await set(ref(db, `rooms/${roomCode}/commands/${requestId ?? crypto.randomUUID()}`), packet);
+  } catch (error) {
+    callbacks.delete(requestId);
+    ackListeners.get(requestId)?.();
+    ackListeners.delete(requestId);
+    callback?.({
+      ok: false,
+      error: error instanceof Error ? error.message : "Could not send command.",
+    });
   }
 }
 
-function setupGuestConnection(connection) {
-  connection.on("data", (data) => {
-    if (data?.type === "command") runHostCommand(connection, data);
-  });
-  connection.on("close", () => {
-    const id = connection._sessionId;
-    if (id && guestConnections.get(id) === connection) {
-      guestConnections.delete(id);
-      game.markDisconnected(id);
-      emitHostState();
-    }
-  });
-  connection.on("error", (error) => {
-    showToast(error.message || "A player disconnected.");
-  });
-}
-
-function startHost(name) {
+async function startHost(name) {
   let attempts = 0;
-  const createPeer = () => {
+  let code;
+  do {
     attempts += 1;
-    const code = makeCode();
-    peer = new Peer(code, PEER_OPTIONS);
-    peer.on("connection", setupGuestConnection);
+    code = makeCode();
+    const roomSnapshot = await get(ref(db, `rooms/${code}/hostId`));
+    if (!roomSnapshot.exists()) break;
+  } while (attempts < 5);
 
-    peer.on("open", (id) => {
-      hostSessionId = id;
-      isHost = true;
-      game.createRoom(id, name, id);
-      emitHostState();
-    });
+  if (attempts >= 5) {
+    showToast("Could not create a unique room.");
+    return;
+  }
 
-    peer.on("error", (error) => {
-      if (error.type === "unavailable-id" && attempts < 5) {
-        peer.destroy();
-        createPeer();
-        return;
-      }
-      showToast(error.message || "Could not create the room.");
-    });
-
-    peer.on("disconnected", () => {
-      showToast("Peer signaling disconnected. Reconnecting...");
-      peer.reconnect();
-    });
-  };
-
-  createPeer();
+  roomCode = code;
+  hostSessionId = sessionId;
+  isHost = true;
+  game.createRoom(sessionId, name, code);
+  const roomRef = ref(db, `rooms/${code}`);
+  await set(ref(db, `rooms/${code}/hostId`), sessionId);
+  roomDisconnect = onDisconnect(roomRef);
+  roomDisconnect.remove();
+  commandListener = onChildAdded(
+    ref(db, `rooms/${code}/commands`),
+    async (snapshot) => {
+      await runHostCommand(snapshot.val());
+      await remove(snapshot.ref);
+    },
+  );
+  presenceListener = onValue(
+    ref(db, `rooms/${code}/presence`),
+    async (snapshot) => {
+      const presence = snapshot.val() ?? {};
+      const roomData = game.roomForSession(hostSessionId);
+      if (!roomData) return;
+      let changed = false;
+      roomData.players.forEach((player) => {
+        const connected = presence[player.id] !== false;
+        if (player.connected !== connected) {
+          player.connected = connected;
+          changed = true;
+        }
+      });
+      if (changed) await emitHostState();
+    },
+  );
+  await emitHostState();
 }
 
-function connectToHost(code, name) {
-  let attempt = 0;
-  let connectionTimer;
-  let joining = true;
+async function connectToHost(code, name) {
+  try {
+    const hostSnapshot = await get(ref(db, `rooms/${code}/hostId`));
+    if (!hostSnapshot.exists()) {
+      showToast("Room not found.");
+      return;
+    }
 
-  const createAttempt = () => {
-    let attemptFailed = false;
-    const guestPeer = new Peer(PEER_OPTIONS);
-    peer = guestPeer;
-    connectionTimer = setTimeout(
-      () => failAttempt("The host did not respond."),
-      8000,
-    );
-
-    const failAttempt = (message) => {
-      clearTimeout(connectionTimer);
-      if (attemptFailed || !joining) return;
-      attemptFailed = true;
-      guestPeer.destroy();
-      peer = null;
-      hostConnection = null;
-      callbacks.clear();
-      attempt += 1;
-      if (attempt < 3) {
-        showToast(`${message} Retrying...`);
-        setTimeout(createAttempt, 500);
-      } else {
-        joining = false;
-        showToast(message || "Could not join the room.");
-        resetConnection();
-      }
-    };
-
-    guestPeer.on("open", () => {
-      hostConnection = guestPeer.connect(code, {
-        reliable: true,
-        serialization: "json",
-      });
-      hostConnection.on("open", () => {
-        clearTimeout(connectionTimer);
-        connectionTimer = setTimeout(
-          () => failAttempt("The host did not respond."),
-          8000,
-        );
-        command("join-room", [code, name], (result) => {
-          clearTimeout(connectionTimer);
-          if (!result.ok) {
-            joining = false;
-            showToast(result.error || "Could not join the room.");
-            resetConnection();
-            return;
-          }
-          joining = false;
-        });
-      });
-      hostConnection.on("data", handlePacket);
-      hostConnection.on("close", () => {
-        if (joining) {
-          failAttempt("The host connection closed.");
-        } else if (room) {
+    roomCode = code;
+    let joining = true;
+    stateListener = onValue(
+      ref(db, `rooms/${code}/states/${sessionId}`),
+      (snapshot) => {
+        if (snapshot.exists()) {
+          setRoom(snapshot.val());
+        } else if (!joining) {
           showToast("The host has closed the room.");
           resetConnection();
         }
-      });
-      hostConnection.on("error", (error) =>
-        failAttempt(error.message || "Connection error."),
-      );
-    });
-    guestPeer.on("error", (error) =>
-      failAttempt(error.message || "Could not join the room."),
+      },
     );
-  };
 
-  createAttempt();
+    const presenceRef = ref(db, `rooms/${code}/presence/${sessionId}`);
+    await set(presenceRef, true);
+    presenceDisconnect = onDisconnect(presenceRef);
+    presenceDisconnect.set(false);
+
+    await command("join-room", [code, name], (result) => {
+      if (!result.ok) {
+        showToast(result.error || "Could not join the room.");
+        resetConnection();
+        return;
+      }
+      joining = false;
+    });
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : "Could not join the room.");
+    resetConnection();
+  }
 }
 
 function createRoom() {
@@ -675,7 +667,9 @@ function createRoom() {
     return;
   }
   localStorage.setItem("cah-name", name);
-  startHost(name);
+  startHost(name).catch((error) => {
+    showToast(error instanceof Error ? error.message : "Could not create the room.");
+  });
 }
 
 function joinRoom() {
@@ -749,7 +743,7 @@ function renderLanding() {
             <button data-action="join-room">JOIN</button>
           </div>
         </div>
-        <div class="status online"><i></i> PEER NETWORK READY</div>
+        <div class="status online"><i></i> FIREBASE READY</div>
       </section>
     </main>
   `;
@@ -966,7 +960,9 @@ app.addEventListener("click", (event) => {
   if (action === "create-room") createRoom();
   if (action === "join-room") joinRoom();
   if (action === "copy-code") copyCode();
-  if (action === "leave-room") command("leave-room");
+  if (action === "leave-room") {
+    command("leave-room", [], () => resetConnection());
+  }
   if (action === "start-game") command("start-game");
   if (action === "toggle-card") toggleCard(Number(button.dataset.index));
   if (action === "submit-cards") submitCards();
@@ -995,6 +991,11 @@ app.addEventListener("keydown", (event) => {
 
 async function init() {
   try {
+    const firebaseApp = initializeApp(firebaseConfig);
+    auth = getAuth(firebaseApp);
+    db = getDatabase(firebaseApp);
+    await signInAnonymously(auth);
+
     const response = await fetch(new URL("./cards.json", import.meta.url));
     if (!response.ok) throw new Error("Could not load the card deck.");
     cards = await response.json();

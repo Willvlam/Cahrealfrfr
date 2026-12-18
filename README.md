@@ -1,8 +1,8 @@
 # Cahrealfrfr
 
-A static, browser-to-browser party game built with plain HTML, CSS, and JavaScript.
-The host browser keeps the authoritative game state and uses PeerJS cloud signaling
-to connect players by room code.
+A static multiplayer party game built with plain HTML, CSS, and JavaScript.
+Firebase Authentication and Realtime Database keep rooms synchronized while the
+host browser remains the authoritative game-state manager.
 
 ## Play
 
@@ -16,6 +16,26 @@ to connect players by room code.
 
 Closing the host tab ends that room. Players can reconnect to an active room with
 the same browser session if their connection drops.
+
+## Firebase setup
+
+1. Create a Firebase project and a web app.
+2. Enable **Authentication → Sign-in method → Anonymous**.
+3. Create a **Realtime Database**.
+4. Copy the web app config into `firebase-config.js`.
+5. Set the Realtime Database rules to allow signed-in users:
+
+```json
+{
+  "rules": {
+    ".read": "auth != null",
+    ".write": "auth != null"
+  }
+}
+```
+
+The config values are public Firebase identifiers, not secrets. For a production
+game, replace the broad rules with room-specific validation rules.
 
 ## Run locally
 
@@ -31,9 +51,10 @@ Then open `http://localhost:8000`.
 
 Push to `main` (or run the workflow manually), then enable GitHub Pages with
 **GitHub Actions** as the source. The workflow copies `index.html`, `styles.css`,
-`app.js`, and `cards.json` into the Pages artifact.
+`app.js`, `firebase-config.js`, and `cards.json` into the Pages artifact.
 
-No application server, database, build step, or secrets are required.
+No application server or build step is required. Firebase configuration is
+required for live multiplayer.
 
 ## Card data
 
